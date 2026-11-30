@@ -2,6 +2,22 @@
 
 Switchboard is an OpenAI-compatible LLM inference gateway with tenant-scoped caching, bounded provider failure handling, and a replay tool for comparing routing policies. The local demo uses two deterministic mock models and requires no vendor API key.
 
+## Quickstart
+
+With Python 3.12+, `uv`, and Docker Compose available, run these commands from a clean checkout:
+
+```text
+uv sync --locked --all-groups
+uv run python scripts/demo.py
+```
+
+The demo starts a disposable Compose project, runs buffered and streamed OpenAI SDK requests,
+compares four routing policies plus exact caching, and stops the stack. It uses loopback ports
+6380, 8000–8002, and 8005–8008. Add `--semantic` to include Qdrant and the pinned embedding model,
+or `--report replay.json` to save the raw results.
+
+The [release notes](docs/release-notes.md) cover the portfolio release and link to the hosted replay.
+
 ## Why Switchboard exists
 
 LLM gateways can make routing and caching look simple while hiding difficult correctness questions: Was a cached answer actually safe to reuse? Did a retry duplicate cost? Did a streaming disconnect leak a connection? Did a cheaper route harm answer quality? Switchboard is designed to make those decisions explicit, testable, and measurable.

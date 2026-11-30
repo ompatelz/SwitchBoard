@@ -78,6 +78,26 @@ A separate loopback test runs the four cache-disabled policies over real HTTP be
 gateways and the mock provider, with in-memory rate-limit responses. Run it with
 `uv run pytest -q tests/integration/test_streaming_network.py -k routing_replay`.
 
+## Hosted Compose run
+
+The [Phase 4 CI run](https://github.com/ompatelz/SwitchBoard/actions/runs/46414687655) ran the same
+workload with real Redis, Qdrant, and the pinned embedding model. Its 168 requests had zero errors.
+Acceptance, cache hits, and synthetic cost matched the in-process table. The per-path p95 from
+that single hosted run is recorded below for reproduction. It measures the fixture stack and its
+shared runner environment.
+
+| Path | p95 (ms) |
+| --- | ---: |
+| Fixed | 4.411 |
+| Cheapest | 4.655 |
+| Rules | 4.337 |
+| Quality | 5.544 |
+| Fixed + exact | 6.013 |
+| Fixed + exact + semantic | 27.625 |
+| Quality + exact + semantic | 19.428 |
+
+Both semantic paths traded fewer provider calls for higher p95 on this workload.
+
 ## Optional usage ledger
 
 For a gateway started directly, set `SWITCHBOARD_USAGE_LEDGER_PATH` to a SQLite file in an existing
