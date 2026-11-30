@@ -18,6 +18,7 @@ build/
 .env
 .env.*
 !.env.example
+switchboard-usage.sqlite3*
 
 # Editors and operating systems
 .idea/

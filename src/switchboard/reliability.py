@@ -86,6 +86,15 @@ class CircuitBreaker:
         self.opened_at = 0.0
         self.probes_in_flight = 0
 
+    @property
+    def can_attempt(self) -> bool:
+        """Check whether an attempt may proceed without reserving a probe."""
+        if self.state is CircuitState.OPEN:
+            return self.clock() - self.opened_at >= self.recovery_seconds
+        if self.state is CircuitState.HALF_OPEN:
+            return self.probes_in_flight < self.half_open_probes
+        return True
+
     def acquire(self) -> bool:
         """Return whether this call owns a half-open probe slot."""
         if self.state is CircuitState.OPEN:

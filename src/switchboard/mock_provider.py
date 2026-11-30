@@ -25,6 +25,7 @@ from switchboard.contracts import (
     HealthResponse,
 )
 from switchboard.request_ids import RequestIdMiddleware
+from switchboard.routing import FAST_FIXTURE_MODEL
 from switchboard.semantic_policy import (
     STATIC_DEFINITIONS,
     STATIC_FIXTURE_MODEL,
@@ -34,6 +35,11 @@ from switchboard.semantic_policy import (
 Prompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Seed = Annotated[int, Field(ge=0, le=4_294_967_295)]
 MOCK_CREATED_TIMESTAMP = 1_700_000_000
+# Deliberate errors in the cheaper fixture model make the routing trade-off measurable.
+_FAST_FIXTURE_ERRORS = {
+    "hash table": "A hash table stores key-value pairs in sorted key order.",
+    "heap": "A heap is a tree whose nodes are arranged in sorted traversal order.",
+}
 MockStreamScenario = Literal[
     "normal",
     "delayed",
@@ -110,12 +116,13 @@ def build_mock_response(request: MockGenerationRequest) -> MockGenerationRespons
 
 
 def _mock_chat_content(request: ChatCompletionRequest, digest: str) -> str:
-    subject = static_definition_subject(request) if request.model == STATIC_FIXTURE_MODEL else None
-    return (
-        STATIC_DEFINITIONS[subject]
-        if subject is not None
-        else f"Deterministic mock completion {digest[:16]}"
-    )
+    if request.model in {STATIC_FIXTURE_MODEL, FAST_FIXTURE_MODEL}:
+        subject = static_definition_subject(request)
+        if subject is not None:
+            if request.model == FAST_FIXTURE_MODEL:
+                return _FAST_FIXTURE_ERRORS.get(subject, STATIC_DEFINITIONS[subject])
+            return STATIC_DEFINITIONS[subject]
+    return f"Deterministic mock completion {digest[:16]}"
 
 
 def build_mock_chat_completion(request: ChatCompletionRequest) -> ChatCompletionResponse:

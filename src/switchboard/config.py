@@ -3,10 +3,13 @@
 import json
 import os
 import re
+from pathlib import Path
 from typing import Self
 
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, RedisDsn, model_validator
+
+from switchboard.routing import RoutingConstraints, RoutingStrategy
 
 DEFAULT_MOCK_PROVIDER_URL = AnyHttpUrl("http://127.0.0.1:8001")
 DEFAULT_REDIS_URL = RedisDsn("redis://127.0.0.1:6379/0")
@@ -28,6 +31,7 @@ class GatewaySettings(BaseModel):
     tenant_key_hashes: dict[str, str] = Field(default_factory=dict)
     revoked_key_hashes: set[str] = Field(default_factory=set)
     redis_url: RedisDsn = DEFAULT_REDIS_URL
+    exact_cache_enabled: bool = True
     cache_ttl_seconds: int = Field(default=300, ge=1, le=86_400)
     redis_timeout_seconds: float = Field(default=0.25, gt=0, le=5)
     rate_limit_requests: int = Field(default=120, ge=1, le=100_000)
@@ -38,6 +42,10 @@ class GatewaySettings(BaseModel):
     upstream_write_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
     upstream_pool_timeout_seconds: float = Field(default=1.0, gt=0, le=30)
     semantic_cache_enabled: bool = False
+    routing_strategy: RoutingStrategy | None = None
+    routing_tenant_constraints: dict[str, RoutingConstraints] = Field(default_factory=dict)
+    routed_cache_enabled: bool = False
+    usage_ledger_path: Path | None = None
     semantic_similarity_threshold: float = Field(default=0.94, ge=0, le=1)
     semantic_candidate_count: int = Field(default=3, ge=1, le=20)
     embedding_service_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8003")
@@ -54,6 +62,18 @@ class GatewaySettings(BaseModel):
                 raise ValueError("invalid API-key digest")
         if any(not SHA256_PATTERN.fullmatch(value) for value in self.revoked_key_hashes):
             raise ValueError("invalid revoked API-key digest")
+        return self
+
+    @model_validator(mode="after")
+    def validate_routing(self) -> Self:
+        if self.routing_strategy is not None and self.secondary_mock_provider_url is not None:
+            raise ValueError("fixture routing requires a single configured provider")
+        if self.routed_cache_enabled and not (self.routing_strategy and self.exact_cache_enabled):
+            raise ValueError("routed caching requires a routing strategy and exact caching")
+        if self.usage_ledger_path is not None and self.routing_strategy is None:
+            raise ValueError("the routed usage ledger requires a routing strategy")
+        if self.routing_tenant_constraints.keys() - self.tenant_key_hashes.keys():
+            raise ValueError("routing constraints must identify configured tenants")
         return self
 
     def http_timeout(self) -> httpx.Timeout:
@@ -89,6 +109,7 @@ class GatewaySettings(BaseModel):
                     os.getenv("SWITCHBOARD_REVOKED_KEY_HASHES_JSON", "[]")
                 ),
                 "redis_url": os.getenv("SWITCHBOARD_REDIS_URL", str(DEFAULT_REDIS_URL)),
+                "exact_cache_enabled": os.getenv("SWITCHBOARD_EXACT_CACHE_ENABLED", "true"),
                 "cache_ttl_seconds": os.getenv("SWITCHBOARD_CACHE_TTL_SECONDS", "300"),
                 "redis_timeout_seconds": os.getenv("SWITCHBOARD_REDIS_TIMEOUT_SECONDS", "0.25"),
                 "rate_limit_requests": os.getenv("SWITCHBOARD_RATE_LIMIT_REQUESTS", "120"),
@@ -111,6 +132,12 @@ class GatewaySettings(BaseModel):
                     "SWITCHBOARD_UPSTREAM_POOL_TIMEOUT_SECONDS", "1.0"
                 ),
                 "semantic_cache_enabled": os.getenv("SWITCHBOARD_SEMANTIC_CACHE_ENABLED", "false"),
+                "routing_strategy": os.getenv("SWITCHBOARD_ROUTING_STRATEGY") or None,
+                "routing_tenant_constraints": json.loads(
+                    os.getenv("SWITCHBOARD_ROUTING_TENANT_CONSTRAINTS_JSON", "{}")
+                ),
+                "routed_cache_enabled": os.getenv("SWITCHBOARD_ROUTED_CACHE_ENABLED", "false"),
+                "usage_ledger_path": os.getenv("SWITCHBOARD_USAGE_LEDGER_PATH") or None,
                 "semantic_similarity_threshold": os.getenv(
                     "SWITCHBOARD_SEMANTIC_SIMILARITY_THRESHOLD", "0.94"
                 ),

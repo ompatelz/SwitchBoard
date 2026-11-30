@@ -1,6 +1,6 @@
 # Switchboard
 
-Switchboard is an OpenAI-compatible LLM inference gateway that will choose a safe, cost-effective way to fulfill each request and produce reproducible evidence about the quality, cost, latency, and reliability trade-offs behind that choice.
+Switchboard is an OpenAI-compatible LLM inference gateway with tenant-scoped caching, bounded provider failure handling, and a replay tool for comparing routing policies. The local demo uses two deterministic mock models and requires no vendor API key.
 
 ## Why Switchboard exists
 
@@ -8,10 +8,9 @@ LLM gateways can make routing and caching look simple while hiding difficult cor
 
 The project is a learning-focused, portfolio-grade backend and ML-systems implementation. Claims will be tied to reproducible tests and experiments rather than aspirational benchmark numbers.
 
-## Current scope: gateway reliability and guarded semantic fixture
+## Current scope
 
-Phase 0 and Phase 1 are merged. This branch adds bounded mock-provider reliability while
-preserving the runnable two-service foundation:
+The gateway and mock provider run in separate processes:
 
 - an installable `src/switchboard` Python package;
 - a reproducible `uv` environment and committed lockfile;
@@ -273,7 +272,7 @@ The local semantic path was slower than the mock provider path; no savings are c
 ## Phase 2 measurements and fault injection
 
 The checked-in benchmark uses real HTTP against the Compose mock provider, a cached gateway,
-and an optional second gateway whose secondary-provider policy bypasses the cache. The results
+and an optional second gateway with caching disabled. The historical results
 are local mock measurements with the workload, percentiles, error rates, and limitations in
 [`docs/benchmark-results.md`](docs/benchmark-results.md). To reproduce them after generating the
 development key above:
@@ -291,6 +290,25 @@ The stopped-Redis experiment deliberately returns 503 because rate enforcement f
 Normal Compose without `--profile benchmark` does not start the second gateway. The fault matrix
 in [`docs/fault-matrix.md`](docs/fault-matrix.md) maps each injected failure to an exact test and
 states where the test does not prove a broader production property.
+
+## Compare routing policies
+
+Generate the local development key as shown above, then start the replay gateways:
+
+```powershell
+docker compose -f deploy/compose.yaml --profile benchmark --profile routing --profile routing-cache up --build --wait --wait-timeout 180
+uv run python -m switchboard.replay --compare --exact-url http://127.0.0.1:8008
+docker compose -f deploy/compose.yaml --profile benchmark --profile routing --profile routing-cache down --timeout 15
+```
+
+The report compares fixed, cheapest-eligible, rules-based, and quality-floor policies on the same
+labeled definitions and paraphrases. It records answer acceptance, errors, p50/p95/p99, provider
+attempts, cache hits, and synthetic cost per acceptable answer. Run `uv run python -m
+switchboard.replay` for the original fixed-only check against port 8002.
+
+The opt-in buffered `switchboard-auto` model alias exposes the selected model and policy version
+in each successful response. See the [routing evaluation](docs/routing-replay.md) for the
+seven-way comparison, local ledger, and fixture results.
 
 ## Troubleshooting
 
