@@ -2,9 +2,9 @@
 
 ## Current workstream
 
-- **Workstream:** Quality-aware routing and replay
-- **Active slice:** Routing policies, versioned usage accounting, and comparative replay
-- **State:** Seven routing and cache paths verified in process. Guarded semantic caching is merged and defaults to off. Its acceptance evidence covers the narrow synthetic fixture.
+- **Workstream:** Portfolio release
+- **Active slice:** Quickstart, demo, and release notes
+- **State:** Phase 4 is merged. All seven routing and cache paths passed on hosted Compose with Redis, Qdrant, and the pinned embedding model. Guarded semantic caching defaults to off for regular use.
 - **Updated:** 2026-11-30 (Asia/Calcutta)
 
 ## Fixed-model replay baseline
@@ -467,5 +467,5 @@ Phase 0D clean-start verification:
 
 ## Next capability
 
-Run the live Compose replay with real Redis and the pinned semantic dependencies. Expand the
-evaluation to independent workloads before making claims about real-model quality or cost.
+The [release notes](release-notes.md) describe the portfolio-ready fixture scope.
+Independent workloads and real-provider evaluation are follow-up work.
