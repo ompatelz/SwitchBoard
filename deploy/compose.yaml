@@ -76,7 +76,7 @@ services:
       retries: 20
       start_period: 5s
 
-  gateway-uncached:
+  gateway-uncached: &routing-replay-gateway
     <<: *switchboard-service
     profiles: [benchmark]
     command:
@@ -87,9 +87,11 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
-    environment:
+    environment: &routing-replay-environment
       SWITCHBOARD_MOCK_PROVIDER_URL: http://mock-provider:8001
-      SWITCHBOARD_SECONDARY_MOCK_PROVIDER_URL: http://mock-provider:8001
+      SWITCHBOARD_EXACT_CACHE_ENABLED: "false"
+      SWITCHBOARD_PROVIDER_MAX_ATTEMPTS: "1"
+      SWITCHBOARD_ROUTING_STRATEGY: fixed
       SWITCHBOARD_REDIS_URL: redis://redis:6379/0
       SWITCHBOARD_TENANT_KEY_HASHES_JSON: ${SWITCHBOARD_TENANT_KEY_HASHES_JSON:?Set tenant key hashes before starting Compose}
       SWITCHBOARD_RATE_LIMIT_REQUESTS: ${SWITCHBOARD_RATE_LIMIT_REQUESTS:-120}
@@ -110,6 +112,63 @@ services:
       timeout: 2s
       retries: 20
       start_period: 5s
+
+  routing-cheapest:
+    <<: *routing-replay-gateway
+    profiles: [routing]
+    environment:
+      <<: *routing-replay-environment
+      SWITCHBOARD_ROUTING_STRATEGY: cheapest
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/1
+    ports: ["127.0.0.1:8005:8000"]
+
+  routing-rules:
+    <<: *routing-replay-gateway
+    profiles: [routing]
+    environment:
+      <<: *routing-replay-environment
+      SWITCHBOARD_ROUTING_STRATEGY: rules
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/2
+    ports: ["127.0.0.1:8006:8000"]
+
+  routing-quality:
+    <<: *routing-replay-gateway
+    profiles: [routing]
+    environment:
+      <<: *routing-replay-environment
+      SWITCHBOARD_ROUTING_STRATEGY: quality
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/3
+    ports: ["127.0.0.1:8007:8000"]
+
+  routing-exact:
+    <<: *routing-replay-gateway
+    profiles: [routing-cache]
+    environment: &routing-exact-environment
+      <<: *routing-replay-environment
+      SWITCHBOARD_EXACT_CACHE_ENABLED: "true"
+      SWITCHBOARD_ROUTED_CACHE_ENABLED: "true"
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/4
+    ports: ["127.0.0.1:8008:8000"]
+
+  routing-semantic:
+    <<: *routing-replay-gateway
+    profiles: [routing-semantic]
+    environment: &routing-semantic-environment
+      <<: *routing-exact-environment
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/5
+      SWITCHBOARD_SEMANTIC_CACHE_ENABLED: "true"
+      SWITCHBOARD_EMBEDDING_SERVICE_URL: http://embedding-worker:8003
+      SWITCHBOARD_QDRANT_URL: http://qdrant:6333
+    ports: ["127.0.0.1:8009:8000"]
+
+  routing-quality-cache:
+    <<: *routing-replay-gateway
+    profiles: [routing-semantic]
+    environment:
+      <<: *routing-semantic-environment
+      SWITCHBOARD_ROUTING_STRATEGY: quality
+      SWITCHBOARD_REDIS_URL: redis://redis:6379/6
+    ports: ["127.0.0.1:8010:8000"]
 
   redis:
     image: redis:7.4-alpine

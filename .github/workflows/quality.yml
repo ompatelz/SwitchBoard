@@ -48,7 +48,7 @@ jobs:
 
   compose-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     needs: quality
 
     steps:
@@ -92,10 +92,15 @@ jobs:
           SWITCHBOARD_REDIS_INTEGRATION_URL: redis://127.0.0.1:6380/15
         run: uv run pytest -m redis tests/integration/test_redis_cache.py
 
+      - name: Compare routing and both cache paths over HTTP
+        run: |
+          docker compose -f deploy/compose.yaml --profile benchmark --profile routing --profile routing-cache --profile routing-semantic --profile embedding --profile semantic up --build --wait --wait-timeout 240
+          uv run python -m switchboard.replay --compare --exact-url http://127.0.0.1:8008 --semantic-url http://127.0.0.1:8009 --quality-cache-url http://127.0.0.1:8010
+
       - name: Show service logs after failure
         if: failure()
-        run: docker compose -f deploy/compose.yaml logs --no-color
+        run: docker compose -f deploy/compose.yaml --profile '*' logs --no-color
 
       - name: Stop Compose services
         if: always()
-        run: docker compose -f deploy/compose.yaml down --timeout 15
+        run: docker compose -f deploy/compose.yaml --profile '*' down --timeout 15

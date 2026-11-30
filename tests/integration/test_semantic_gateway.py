@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from contextlib import ExitStack
 from typing import Any, cast
 
 import httpx
@@ -14,6 +15,8 @@ from switchboard.contracts import ChatCompletionRequest
 from switchboard.embedding_model import MODEL_DIMENSION, MODEL_NAME, MODEL_REVISION
 from switchboard.gateway import create_app
 from switchboard.mock_provider import build_mock_chat_completion, build_mock_stream_chunks
+from switchboard.replay import CACHED_SCENARIOS, replay_comparison
+from switchboard.routing import FAST_FIXTURE_MODEL, ROUTED_MODEL, RoutingStrategy
 from switchboard.semantic_vectors import _KEYWORD_FIELDS
 
 KEY_A = "semantic-tenant-a-test-key-0123456789"
@@ -166,16 +169,124 @@ class Upstream:
 
 
 def clients(
-    redis: MemoryRedis, embedding: EmbeddingTransport, qdrant: QdrantTransport, upstream: Upstream
+    redis: MemoryRedis,
+    embedding: EmbeddingTransport,
+    qdrant: QdrantTransport,
+    upstream: Upstream,
+    **overrides: object,
 ) -> TestClient:
     app = create_app(
-        settings(),
+        settings(**overrides),
         transport=httpx.MockTransport(upstream),
         redis_client=redis,
         embedding_transport=httpx.MockTransport(embedding),
         qdrant_transport=httpx.MockTransport(qdrant),
     )
     return TestClient(app)
+
+
+def test_quality_routing_only_reuses_semantics_for_the_eligible_selected_model() -> None:
+    redis, embedding, qdrant, upstream = (
+        MemoryRedis(),
+        EmbeddingTransport(),
+        QdrantTransport(),
+        Upstream(),
+    )
+    with clients(
+        redis,
+        embedding,
+        qdrant,
+        upstream,
+        routing_strategy="quality",
+        routed_cache_enabled=True,
+    ) as client:
+        easy = client.post(
+            "/v1/chat/completions",
+            json=body("What is a stack?", model=ROUTED_MODEL),
+            headers=auth(KEY_A),
+        )
+        for prompt in ("What is a heap?", "Define a heap?"):
+            advanced = client.post(
+                "/v1/chat/completions",
+                json=body(prompt, model=ROUTED_MODEL),
+                headers=auth(KEY_A),
+            )
+            assert advanced.status_code == 200
+    assert easy.status_code == 200
+    assert easy.json()["model"] == FAST_FIXTURE_MODEL
+    assert advanced.json()["model"] == FIXTURE_MODEL
+    assert advanced.headers["x-switchboard-cache"] == "semantic"
+    assert advanced.headers["x-switchboard-routing-policy"] == "fixture-routing-v1:quality"
+    assert upstream.calls == 2
+    assert len(qdrant.points) == 1
+
+
+def test_compare_all_routing_and_cache_paths() -> None:
+    with ExitStack() as active:
+
+        def connect(strategy: RoutingStrategy, *, cache: str = "off") -> httpx.Client:
+            gateway = active.enter_context(
+                clients(
+                    MemoryRedis(),
+                    EmbeddingTransport(),
+                    QdrantTransport(),
+                    Upstream(),
+                    routing_strategy=strategy,
+                    provider_max_attempts=1,
+                    routed_cache_enabled=cache != "off",
+                    semantic_cache_enabled=cache == "semantic",
+                )
+            )
+
+            def send(request: httpx.Request) -> httpx.Response:
+                result = gateway.request(
+                    request.method,
+                    request.url.path,
+                    content=request.content,
+                    headers=dict(request.headers),
+                )
+                return httpx.Response(
+                    result.status_code, headers=dict(result.headers), content=result.content
+                )
+
+            return active.enter_context(
+                httpx.Client(
+                    base_url="http://gateway.local",
+                    headers=auth(KEY_A),
+                    transport=httpx.MockTransport(send),
+                )
+            )
+
+        report = replay_comparison(
+            {strategy: connect(strategy) for strategy in RoutingStrategy},
+            cached_clients={
+                name: connect(scenario.strategy, cache=scenario.cache)
+                for name, scenario in CACHED_SCENARIOS.items()
+            },
+        )
+    assert report["comparison_verified"]
+    strategies = cast(dict[str, dict[str, Any]], report["strategies"])
+    assert strategies["cheapest"]["acceptable_answers"] == 12
+    assert all(
+        strategy["acceptable_answers"] == 24
+        for name, strategy in strategies.items()
+        if name != "cheapest"
+    )
+    assert strategies["exact"]["answer_sources"] == {"provider": 6, "exact": 18}
+    assert strategies["semantic"]["answer_sources"] == {"provider": 4, "exact": 8, "semantic": 12}
+    assert strategies["quality-cache"]["answer_sources"] == {
+        "provider": 5,
+        "exact": 13,
+        "semantic": 6,
+    }
+    for name, strategy in strategies.items():
+        print(
+            name,
+            strategy["acceptable_answers"],
+            strategy["total_synthetic_cost"],
+            strategy["answer_sources"],
+            strategy["errors"],
+        )
 
 
 def test_exact_first_then_tenant_scoped_semantic_hit() -> None:

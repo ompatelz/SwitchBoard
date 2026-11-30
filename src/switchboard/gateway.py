@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import Annotated, Literal, cast
+from uuid import uuid4
 
 import httpx
 import redis.asyncio as redis
@@ -37,6 +38,7 @@ from switchboard.provider import (
     ChatProvider,
     ChatProviderStream,
     HttpxMockProvider,
+    InvalidProviderResponseError,
     ProviderConnectionError,
     ProviderError,
     ProviderRateLimitError,
@@ -55,6 +57,16 @@ from switchboard.reliability import (
     RetryPolicy,
 )
 from switchboard.request_ids import RequestIdMiddleware
+from switchboard.routing import (
+    POLICY_VERSION,
+    PRICING_VERSION,
+    ROUTED_MODEL,
+    NoEligibleRoute,
+    RouteDecision,
+    RoutingConstraints,
+    estimate_fixture_cost,
+    select_route,
+)
 from switchboard.semantic_cache import SemanticCache, SemanticLookupResult
 from switchboard.semantic_policy import (
     STATIC_FIXTURE_MODEL,
@@ -62,10 +74,12 @@ from switchboard.semantic_policy import (
     static_definition_subject,
 )
 from switchboard.semantic_vectors import QdrantRepository, QdrantUnavailable
+from switchboard.usage_ledger import UsageEvent, UsageLedger, UsageLedgerError, UsageOutcome
 
 ErrorType = Literal[
     "invalid_request_error", "provider_error", "authentication_error", "rate_limit_error"
 ]
+DEFAULT_ROUTING_CONSTRAINTS = RoutingConstraints()
 
 
 class GatewayError(Exception):
@@ -107,7 +121,7 @@ def get_tenant_identity(request: Request) -> TenantIdentity:
 
 
 def get_exact_cache(request: Request) -> ExactCache | None:
-    """Return the eligible process's cache; fallback policies bypass it."""
+    """Return the cache when this process enables it and has one provider."""
     return cast(ExactCache | None, request.app.state.exact_cache)
 
 
@@ -247,6 +261,42 @@ async def _stop_task(task: asyncio.Task[None]) -> None:
         await task
 
 
+async def _record_routed_usage(
+    ledger: UsageLedger,
+    metrics: GatewayMetrics,
+    route: RouteDecision,
+    event_id: str,
+    outcome: UsageOutcome,
+    completion: ChatCompletionResponse | None,
+) -> None:
+    usage = completion.usage if completion is not None else None
+    cost = (
+        estimate_fixture_cost(route.model, usage.prompt_tokens, usage.completion_tokens)
+        if usage is not None
+        else None
+    )
+    try:
+        await ledger.record(
+            UsageEvent(
+                event_id=event_id,
+                policy_version=route.policy_version,
+                pricing_version=PRICING_VERSION,
+                model=route.model,
+                outcome=outcome,
+                usage_status="estimated" if cost is not None else "unknown",
+                prompt_tokens=usage.prompt_tokens
+                if usage is not None and cost is not None
+                else None,
+                completion_tokens=(
+                    usage.completion_tokens if usage is not None and cost is not None else None
+                ),
+                synthetic_cost_units=cost,
+            )
+        )
+    except UsageLedgerError:
+        metrics.usage_ledger_errors.inc()
+
+
 def create_app(
     settings: GatewaySettings | None = None,
     *,
@@ -257,14 +307,20 @@ def create_app(
 ) -> FastAPI:
     """Create an isolated gateway application instance."""
     resolved_settings = settings or GatewaySettings.from_env()
-    provider_policy = hashlib.sha256(
-        f"mock-v1:{resolved_settings.mock_provider_url}".encode()
-    ).hexdigest()
+    provider_identity = f"mock-v1:{resolved_settings.mock_provider_url}"
+    routing_strategy = resolved_settings.routing_strategy
+    if resolved_settings.routed_cache_enabled and routing_strategy is not None:
+        provider_identity += f":{POLICY_VERSION}:{routing_strategy.value}"
+    provider_policy = hashlib.sha256(provider_identity.encode()).hexdigest()
     metrics = GatewayMetrics()
+    ledger_path = resolved_settings.usage_ledger_path
+    usage_ledger = UsageLedger(ledger_path) if ledger_path is not None else None
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
+            if usage_ledger is not None:
+                await usage_ledger.initialize()
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
                     base_url=str(resolved_settings.mock_provider_url),
@@ -330,18 +386,19 @@ def create_app(
                 limit=resolved_settings.rate_limit_requests,
                 window_seconds=resolved_settings.rate_limit_window_seconds,
             )
-            application.state.exact_cache = (
+            exact_cache = (
                 ExactCache(
                     cache_connection,
                     ttl_seconds=resolved_settings.cache_ttl_seconds,
                     provider_policy=provider_policy,
                     metrics=metrics,
                 )
-                if secondary_name is None
+                if resolved_settings.exact_cache_enabled and secondary_name is None
                 else None
             )
+            application.state.exact_cache = exact_cache
             application.state.semantic_cache = None
-            if resolved_settings.semantic_cache_enabled and secondary_name is None:
+            if resolved_settings.semantic_cache_enabled and exact_cache is not None:
                 embedder = await stack.enter_async_context(
                     EmbeddingClient(
                         EmbeddingClientSettings(
@@ -362,7 +419,7 @@ def create_app(
                 application.state.semantic_cache = SemanticCache(
                     embedder=embedder,
                     vectors=vectors,
-                    exact=cast(ExactCache, application.state.exact_cache),
+                    exact=exact_cache,
                     metrics=metrics,
                     threshold=resolved_settings.semantic_similarity_threshold,
                     candidate_count=resolved_settings.semantic_candidate_count,
@@ -506,6 +563,45 @@ def create_app(
             )
         for key, value in rate_headers.items():
             response.headers[key] = value
+        route: RouteDecision | None = None
+        ledger_event_id: str | None = None
+        usage_completion: ChatCompletionResponse | None = None
+        usage_outcome: UsageOutcome = "error"
+        if request_body.model == ROUTED_MODEL:
+            if routing_strategy is None or request_body.stream:
+                raise GatewayError(
+                    422,
+                    "routing_unavailable",
+                    "The routing alias requires an enabled buffered routing policy.",
+                    "invalid_request_error",
+                )
+            registry = cast(ProviderRegistry, request.app.state.provider_registry)
+            if not registry.get("primary", stream=False).breaker.can_attempt:
+                raise provider_gateway_error(CircuitOpenError())
+            try:
+                route = select_route(
+                    routing_strategy,
+                    request_body,
+                    tenant_id=tenant.tenant_id,
+                    constraints=resolved_settings.routing_tenant_constraints.get(
+                        tenant.tenant_id, DEFAULT_ROUTING_CONSTRAINTS
+                    ),
+                )
+            except NoEligibleRoute as exc:
+                raise GatewayError(
+                    422,
+                    "no_eligible_route",
+                    "No model meets the routing policy.",
+                    "invalid_request_error",
+                ) from exc
+            request_body = request_body.model_copy(update={"model": route.model})
+            response.headers["X-Switchboard-Routing-Policy"] = route.policy_version
+            response.headers["X-Switchboard-Routed-Model"] = route.model
+            if not resolved_settings.routed_cache_enabled:
+                cache = None
+                semantic = None
+            if usage_ledger is not None:
+                ledger_event_id = uuid4().hex
         try:
             if not request_body.stream:
                 semantic_lookup: SemanticLookupResult | None = None
@@ -513,6 +609,10 @@ def create_app(
                 if cache is not None:
                     cached = await cache.lookup(tenant, request_body)
                     if cached is not None:
+                        if route is not None:
+                            response.headers["X-Switchboard-Cache"] = "exact"
+                            response.headers["X-Switchboard-Usage-Status"] = "source-response"
+                            usage_outcome = "success"
                         return cached
                 else:
                     metrics.cache.labels(result="bypass").inc()
@@ -527,10 +627,14 @@ def create_app(
                     if semantic_lookup.response is not None:
                         response.headers["X-Switchboard-Cache"] = "semantic"
                         response.headers["X-Switchboard-Usage-Status"] = "source-response"
+                        usage_outcome = "success"
                         return semantic_lookup.response
                 completion = await provider.complete(
                     request_body, request_id=request_id_from(request)
                 )
+                if route is not None and completion.model != route.model:
+                    raise InvalidProviderResponseError
+                usage_completion = completion
                 if cache is not None:
                     reference = await cache.store(tenant, request_body, completion)
                     if semantic is not None and semantic_lookup is not None and semantic_context:
@@ -542,6 +646,7 @@ def create_app(
                             semantic_lookup,
                             reference,
                         )
+                usage_outcome = "success"
                 return completion
             metrics.cache.labels(result="bypass").inc()
             if semantic is not None:
@@ -558,6 +663,9 @@ def create_app(
                 request_body,
                 request_id=request_id_from(request),
             )
+        except asyncio.CancelledError:
+            usage_outcome = "cancelled"
+            raise
         except ProviderError as exc:
             raise provider_gateway_error(exc) from exc
         except ConcurrencyLimitError as exc:
@@ -567,6 +675,11 @@ def create_app(
                 "Upstream capacity is full.",
                 "provider_error",
             ) from exc
+        finally:
+            if usage_ledger is not None and route is not None and ledger_event_id is not None:
+                await _record_routed_usage(
+                    usage_ledger, metrics, route, ledger_event_id, usage_outcome, usage_completion
+                )
 
         return StreamingResponse(
             stream_provider_events(provider_stream),

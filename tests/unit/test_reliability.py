@@ -257,6 +257,7 @@ def test_breaker_transitions_with_fake_clock() -> None:
     breaker = CircuitBreaker(
         failure_threshold=2, recovery_seconds=5, half_open_probes=1, clock=lambda: now[0]
     )
+    availability = [breaker.can_attempt]
     assert not breaker.acquire()
     breaker.finish(probe=False, success=False)
     assert_state(breaker, CircuitState.CLOSED)
@@ -266,8 +267,12 @@ def test_breaker_transitions_with_fake_clock() -> None:
     with pytest.raises(CircuitOpenError):
         breaker.acquire()
     now[0] = 5
+    availability.append(breaker.can_attempt)
+    assert_state(breaker, CircuitState.OPEN)
     assert breaker.acquire()
     assert_state(breaker, CircuitState.HALF_OPEN)
+    availability.append(breaker.can_attempt)
+    assert availability == [True, True, False]
     with pytest.raises(CircuitOpenError):
         breaker.acquire()
     breaker.finish(probe=True, success=False)

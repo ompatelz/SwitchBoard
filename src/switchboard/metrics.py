@@ -101,6 +101,11 @@ class GatewayMetrics:
             "Immediate upstream admission rejections",
             registry=registry,
         )
+        self.usage_ledger_errors = Counter(
+            "switchboard_usage_ledger_errors_total",
+            "Failed writes to the optional routed usage ledger",
+            registry=registry,
+        )
 
     def export(self, states: dict[str, str]) -> bytes:
         for provider, current in states.items():

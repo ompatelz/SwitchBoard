@@ -4,7 +4,7 @@ import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 
 import httpx
 import pytest
@@ -17,6 +17,8 @@ from switchboard.contracts import ChatCompletionChunk
 from switchboard.gateway import create_app as create_gateway_app
 from switchboard.mock_provider import MockStreamStateResponse
 from switchboard.mock_provider import create_app as create_mock_provider_app
+from switchboard.replay import replay_comparison
+from switchboard.routing import RoutingStrategy
 
 STREAM_REQUEST = {
     "model": "mock-v1",
@@ -81,6 +83,42 @@ async def running_stack(mock_application: FastAPI) -> AsyncIterator[tuple[str, s
         )
         async with running_server(create_gateway_app(settings)) as gateway_url:
             yield gateway_url, mock_url
+
+
+@pytest.mark.anyio
+async def test_routing_replay_over_loopback_http() -> None:
+    def compare(urls: dict[RoutingStrategy, str]) -> dict[str, object]:
+        with ExitStack() as active:
+            clients = {
+                strategy: active.enter_context(
+                    httpx.Client(
+                        base_url=url,
+                        timeout=5,
+                        headers={"Authorization": f"Bearer {TEST_API_KEY}"},
+                    )
+                )
+                for strategy, url in urls.items()
+            }
+            return replay_comparison(clients, runs=1)
+
+    async with AsyncExitStack() as active:
+        mock_url = await active.enter_async_context(running_server(create_mock_provider_app()))
+        urls: dict[RoutingStrategy, str] = {}
+        for strategy in RoutingStrategy:
+            settings = GatewaySettings.model_validate(
+                {
+                    **GatewaySettings.from_env().model_dump(),
+                    "mock_provider_url": mock_url,
+                    "routing_strategy": strategy,
+                    "exact_cache_enabled": False,
+                    "provider_max_attempts": 1,
+                }
+            )
+            urls[strategy] = await active.enter_async_context(
+                running_server(create_gateway_app(settings))
+            )
+        report = await asyncio.to_thread(compare, urls)
+    assert report["comparison_verified"]
 
 
 async def wait_for_closed_stream(mock_url: str) -> MockStreamStateResponse:

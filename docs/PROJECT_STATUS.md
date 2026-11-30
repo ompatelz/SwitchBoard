@@ -2,10 +2,38 @@
 
 ## Current workstream
 
-- **Workstream:** Guarded semantic cache and quality evaluation
-- **Active slice:** Calibration, adversarial validation, and release evidence
-- **State:** Local acceptance evidence complete for the narrow synthetic fixture; semantic lookup remains disabled by default. Broad or real-provider reuse lacks quality evidence.
-- **Updated:** 2026-11-05 (Asia/Calcutta)
+- **Workstream:** Quality-aware routing and replay
+- **Active slice:** Routing policies, versioned usage accounting, and comparative replay
+- **State:** Seven routing and cache paths verified in process. Guarded semantic caching is merged and defaults to off. Its acceptance evidence covers the narrow synthetic fixture.
+- **Updated:** 2026-11-30 (Asia/Calcutta)
+
+## Fixed-model replay baseline
+
+- The benchmark gateway uses one primary provider with one attempt per request. An explicit
+  cache setting disables exact and semantic response caching while preserving tenant
+  authentication and Redis-backed rate limits.
+- `python -m switchboard.replay` sends four independently labeled definition prompts and
+  repeats them across runs. The JSON report records answer matches, errors, request latencies,
+  and metric deltas. The baseline gate requires one cache bypass and one primary-provider
+  attempt per request.
+- An in-process integration run matched all eight expected fixture answers and verified eight
+  primary attempts with caching disabled. The corresponding cache-enabled control made four
+  upstream calls for eight requests and failed the baseline gate as expected. The live Compose
+  profile passed configuration validation. The local Docker engine was unavailable for a
+  live timing run.
+
+## Phase 4 routing and comparative replay
+
+- Added four deterministic policies for the opt-in buffered `switchboard-auto` alias.
+  Tenant filters, circuit availability, fixture estimates, and model capabilities bound the
+  route. Routed caching is separately opt-in and remains model-, tenant-, and policy-scoped.
+- Added an optional SQLite ledger for routed requests. It stores metadata and versioned
+  estimated usage without request or response content.
+- Executed the seven-path replay through the gateway with deterministic test transports.
+  Fixed, rules, quality, and each cached path matched 24 of 24 labels. Cheapest matched 12
+  of 24. All paths reported zero request errors. See the [results and reproduction commands](routing-replay.md).
+- The four cache-disabled policies also passed a real loopback HTTP replay with a mock provider
+  and simulated rate-limit storage. Full Compose service configuration passed validation.
 
 ## Calibration, adversarial validation, and release evidence
 
@@ -439,4 +467,5 @@ Phase 0D clean-start verification:
 
 ## Next capability
 
-Connect tenant-filtered vector retrieval and guarded semantic cache behavior only after the owner says “continue.”
+Run the live Compose replay with real Redis and the pinned semantic dependencies. Expand the
+evaluation to independent workloads before making claims about real-model quality or cost.
